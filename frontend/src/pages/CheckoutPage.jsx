@@ -37,24 +37,34 @@ export default function CheckoutPage() {
                 let loadedProduct = resData.product;
                 let loadedProducts = Array.isArray(resData.allProducts) ? resData.allProducts : [];
 
-                // If form was not directly embedded, load via resolved embed key
+                // If form or product was not directly embedded, load in a single combined request
                 const formKey = queryForm || resData.form_embed_key || resData.draft.form_embed_key;
-                if (!loadedForm && formKey) {
+                if ((!loadedForm || !loadedProduct) && formKey) {
                   try {
-                    const formRes = await fetch(apiUrl(`/api/forms/embed/${encodeURIComponent(formKey)}`));
-                    if (formRes.ok) loadedForm = await formRes.json();
-                  } catch (e) {}
-                }
-
-                if (!loadedProduct && formKey) {
-                  try {
-                    const prodRes = await fetch(apiUrl(`/api/forms/embed/${encodeURIComponent(formKey)}/product`));
-                    if (prodRes.ok) {
-                      const pData = await prodRes.json();
-                      loadedProducts = Array.isArray(pData.products) ? pData.products : [];
-                      loadedProduct = pData.product || loadedProducts[0];
+                    const formRes = await fetch(apiUrl(`/api/forms/embed/${encodeURIComponent(formKey)}?include=product`));
+                    if (formRes.ok) {
+                      const fetched = await formRes.json();
+                      if (fetched._bundle) {
+                        if (!loadedProduct) {
+                          loadedProducts = Array.isArray(fetched._bundle.products) ? fetched._bundle.products : loadedProducts;
+                          loadedProduct = fetched._bundle.product || loadedProducts[0];
+                        }
+                        delete fetched._bundle;
+                      }
+                      if (!loadedForm) loadedForm = fetched;
                     }
                   } catch (e) {}
+
+                  if (!loadedProduct) {
+                    try {
+                      const prodRes = await fetch(apiUrl(`/api/forms/embed/${encodeURIComponent(formKey)}/product`));
+                      if (prodRes.ok) {
+                        const pData = await prodRes.json();
+                        loadedProducts = Array.isArray(pData.products) ? pData.products : [];
+                        loadedProduct = pData.product || loadedProducts[0];
+                      }
+                    } catch (e) {}
+                  }
                 }
 
                 if (loadedForm) {
@@ -79,15 +89,19 @@ export default function CheckoutPage() {
           }
         }
 
-        // 2. Standard direct checkout resolution
+        // 2. Standard direct checkout resolution (single combined form + product request)
         const embedKey = queryForm || 'EMBED-POTKNOBORD-5463';
 
-        // Fetch form configuration
         let formData = null;
+        let productsData = [];
         try {
-          const formRes = await fetch(apiUrl(`/api/forms/embed/${embedKey}`));
+          const formRes = await fetch(apiUrl(`/api/forms/embed/${encodeURIComponent(embedKey)}?include=product`));
           if (formRes.ok) {
             formData = await formRes.json();
+            if (formData && formData._bundle) {
+              productsData = Array.isArray(formData._bundle.products) ? formData._bundle.products : [];
+              delete formData._bundle;
+            }
           }
         } catch (e) {
           console.warn('Failed to fetch form configuration, using fallback form');
@@ -101,16 +115,17 @@ export default function CheckoutPage() {
         }
         setForm(formData);
 
-        // Fetch products exposed by this public form
-        let productsData = [];
-        try {
-          const productsRes = await fetch(apiUrl(`/api/forms/embed/${encodeURIComponent(embedKey)}/product`));
-          if (productsRes.ok) {
-            const resData = await productsRes.json();
-            productsData = Array.isArray(resData.products) ? resData.products : [];
+        // Fallback to separate product request only if backend didn't return _bundle
+        if (productsData.length === 0) {
+          try {
+            const productsRes = await fetch(apiUrl(`/api/forms/embed/${encodeURIComponent(embedKey)}/product`));
+            if (productsRes.ok) {
+              const resData = await productsRes.json();
+              productsData = Array.isArray(resData.products) ? resData.products : [];
+            }
+          } catch (e) {
+            console.warn('Failed to fetch products API, using fallback product');
           }
-        } catch (e) {
-          console.warn('Failed to fetch products API, using fallback product');
         }
 
         setAllProducts(productsData);
@@ -189,10 +204,10 @@ export default function CheckoutPage() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center min-h-screen bg-[#090d16] text-slate-100 p-4">
+      <div className="flex items-center justify-center min-h-[260px] bg-white text-slate-500 p-4">
         <div className="text-center">
-          <div className="w-8 h-8 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
-          <p className="text-xs text-slate-400">Loading checkout form...</p>
+          <div className="w-7 h-7 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
+          <p className="text-xs">Loading order form...</p>
         </div>
       </div>
     );

@@ -1,9 +1,24 @@
-import makeWASocket, { DisconnectReason, useMultiFileAuthState } from '@whiskeysockets/baileys';
-import QRCode from 'qrcode';
-import pino from 'pino';
 import path from 'path';
 import fs from 'fs';
 import { supabase } from '../config/supabase.js';
+
+let _waDepsPromise = null;
+async function getWaDeps() {
+  if (!_waDepsPromise) {
+    _waDepsPromise = Promise.all([
+      import('@whiskeysockets/baileys'),
+      import('qrcode'),
+      import('pino')
+    ]).then(([baileys, qrMod, pinoMod]) => ({
+      makeWASocket: baileys.default,
+      DisconnectReason: baileys.DisconnectReason,
+      useMultiFileAuthState: baileys.useMultiFileAuthState,
+      QRCode: qrMod.default,
+      pino: pinoMod.default
+    }));
+  }
+  return _waDepsPromise;
+}
 
 export const DEFAULT_STORE_ID = '00000000-0000-0000-0000-784723738041';
 
@@ -298,6 +313,8 @@ class WhatsAppService {
       if (!fs.existsSync(authDir)) {
         fs.mkdirSync(authDir, { recursive: true });
       }
+
+      const { makeWASocket, DisconnectReason, useMultiFileAuthState, QRCode, pino } = await getWaDeps();
 
       const { state, saveCreds } = await useMultiFileAuthState(authDir);
 

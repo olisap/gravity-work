@@ -1,7 +1,22 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import ReactDOM from 'react-dom/client';
-import App from './App.jsx';
 import './index.css';
+
+const CheckoutPage = lazy(() => import('./pages/CheckoutPage.jsx'));
+const App = lazy(() => import('./App.jsx'));
+
+const isCheckoutRoute =
+  typeof window !== 'undefined' &&
+  (window.location.pathname === '/checkout' || window.location.pathname === '/p/checkout');
+
+const RouteFallback = () => (
+  <div className={isCheckoutRoute ? 'flex items-center justify-center min-h-[260px] bg-white text-slate-500 p-4' : 'flex items-center justify-center min-h-screen bg-[#090d16] text-slate-100 p-4'}>
+    <div className="text-center">
+      <div className="w-7 h-7 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
+      <p className="text-xs">{isCheckoutRoute ? 'Loading order form...' : 'Loading portal...'}</p>
+    </div>
+  </div>
+);
 
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -54,7 +69,9 @@ class ErrorBoundary extends React.Component {
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      <Suspense fallback={<RouteFallback />}>
+        {isCheckoutRoute ? <CheckoutPage /> : <App />}
+      </Suspense>
     </ErrorBoundary>
   </React.StrictMode>,
 );

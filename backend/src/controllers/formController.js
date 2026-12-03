@@ -1,4 +1,6 @@
 import { supabase } from '../config/supabase.js';
+import { publicEmbedCache } from '../utils/embedCache.js';
+import { resolveProductsForForm } from './productController.js';
 
 export let mockForms = [
   {
@@ -188,10 +190,14 @@ export async function getFormByEmbedKey(req, res) {
   const { embedKey } = req.params;
   if (!embedKey) return res.status(400).json({ error: 'Embed key required' });
 
+  const includeProduct = req.query.include === 'product';
+
   // Cache public embed configurations at the edge and browser to drastically reduce server egress
   res.set('Cache-Control', 'public, max-age=180, s-maxage=600, stale-while-revalidate=300');
 
-  if (supabase) {
+  let formatted = publicEmbedCache.get(`form:${embedKey}`);
+
+  if (!formatted && supabase) {
     try {
       let query = supabase.from('forms').select('*');
       if (isValidUUID(embedKey)) {
@@ -200,17 +206,30 @@ export async function getFormByEmbedKey(req, res) {
         query = query.eq('embed_key', embedKey);
       }
       const { data, error } = await query.maybeSingle();
-      if (!error && data) return res.json(formatForm(data));
-      if (error) {
+      if (!error && data) {
+        formatted = formatForm(data);
+        publicEmbedCache.set(`form:${embedKey}`, formatted);
+      } else if (error) {
         console.error('getFormByEmbedKey supabase error:', error);
       }
     } catch (e) {
       console.error('getFormByEmbedKey query exception:', e);
     }
   }
-  const form = mockForms.find(f => f.embed_key === embedKey || f.id === embedKey) || mockForms[0];
-  if (!form) return res.status(404).json({ error: 'Embeddable form not found' });
-  res.json(formatForm(form));
+
+  if (!formatted) {
+    const form = mockForms.find(f => f.embed_key === embedKey || f.id === embedKey) || mockForms[0];
+    if (!form) return res.status(404).json({ error: 'Embeddable form not found' });
+    formatted = formatForm(form);
+    publicEmbedCache.set(`form:${embedKey}`, formatted);
+  }
+
+  if (includeProduct) {
+    const bundle = await resolveProductsForForm(formatted);
+    return res.json(bundle ? { ...formatted, _bundle: bundle } : formatted);
+  }
+
+  res.json(formatted);
 }
 
 export async function createForm(req, res) {
@@ -267,6 +286,8 @@ export async function createForm(req, res) {
     if (!error && data && data.length > 0) {
       const formatted = formatForm(data[0]);
       mockForms.unshift(formatted);
+      publicEmbedCache.invalidatePrefix('form:');
+      publicEmbedCache.invalidatePrefix('form_products:');
       console.log('✅ Form successfully saved to Supabase:', formatted.name, `(${formatted.embed_key})`);
       return res.status(201).json(formatted);
     } else if (error) {
@@ -294,6 +315,8 @@ export async function updateForm(req, res) {
       const formatted = formatForm(data[0]);
       const idx = mockForms.findIndex(f => f.id === id);
       if (idx !== -1) mockForms[idx] = { ...mockForms[idx], ...formatted };
+      publicEmbedCache.invalidatePrefix('form:');
+      publicEmbedCache.invalidatePrefix('form_products:');
       return res.json(formatted);
     } else if (error) {
       console.error('❌ Supabase form update error:', error.message);
@@ -316,6 +339,8 @@ export async function deleteForm(req, res) {
     const { error } = await supabase.from('forms').delete().eq('id', id).eq('store_id', req.storeId);
     if (!error) {
       mockForms = mockForms.filter(f => f.id !== id);
+      publicEmbedCache.invalidatePrefix('form:');
+      publicEmbedCache.invalidatePrefix('form_products:');
       return res.json({ success: true, id });
     }
     return res.status(502).json({ error: 'Form could not be deleted from Supabase', details: error.message });

@@ -200,8 +200,8 @@ app.post('/api/broadcast/cancel', requireAuth, requireStoreContext, (req, res) =
 if (!process.env.VERCEL) {
   AbandonmentWorker.startWorker(60000);
 
-  // Auto-reconnect WhatsApp for all stores with saved local or cloud credentials
-  (async () => {
+  // Defer WhatsApp auto-reconnect until after HTTP server binds and handles initial requests
+  setTimeout(async () => {
     try {
       const storeIdsToScan = new Set(['00000000-0000-0000-0000-784723738041', '00000000-0000-0000-0000-784637855674']);
       if (supabase) {
@@ -223,7 +223,7 @@ if (!process.env.VERCEL) {
     } catch (err) {
       console.error('Failed auto-reconnect WhatsApp on startup:', err.message);
     }
-  })();
+  }, 2500);
 }
 
 import { fileURLToPath } from 'url';

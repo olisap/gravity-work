@@ -1,4 +1,5 @@
 import { supabase } from '../config/supabase.js';
+import { publicEmbedCache } from '../utils/embedCache.js';
 
 let mockCategories = [];
 
@@ -22,32 +23,63 @@ export async function getProducts(req, res) {
   res.json(list);
 }
 
-export async function getProductForPublicForm(req, res) {
-  const { embedKey } = req.params;
-  if (!supabase) return res.status(503).json({ error: 'Public checkout is unavailable' });
-
-  const { data: form, error: formError } = await supabase
-    .from('forms')
-    .select('linked_product_id, fields_config, store_id')
-    .eq('embed_key', embedKey)
-    .maybeSingle();
-  if (formError) return res.status(502).json({ error: 'Checkout form could not be loaded' });
-  if (!form?.linked_product_id || !form.store_id) return res.status(404).json({ error: 'Checkout product not found' });
+export async function resolveProductsForForm(form) {
+  if (!form?.linked_product_id || !form.store_id || !supabase) return null;
 
   const productIds = [form.linked_product_id];
-  const upsellProductId = form.fields_config?.upsell_product_id;
-  if (upsellProductId) productIds.push(upsellProductId);
+  const upsellProductId = form.fields_config?.upsell_product_id || form.upsell_product_id;
+  if (upsellProductId && !productIds.includes(upsellProductId)) {
+    productIds.push(upsellProductId);
+  }
+
+  const cacheKey = `products:${form.store_id}:${productIds.join(',')}`;
+  const cached = publicEmbedCache.get(cacheKey);
+  if (cached) return cached;
 
   const { data: products, error: productError } = await supabase
     .from('products')
     .select('*')
     .eq('store_id', form.store_id)
     .in('id', productIds);
-  if (productError) return res.status(502).json({ error: 'Checkout product could not be loaded' });
+  if (productError) throw productError;
 
   const product = products?.find(item => item.id === form.linked_product_id);
-  if (!product) return res.status(404).json({ error: 'Checkout product not found' });
-  res.json({ product, products });
+  if (!product) return null;
+
+  const result = { product, products };
+  publicEmbedCache.set(cacheKey, result);
+  return result;
+}
+
+export async function getProductForPublicForm(req, res) {
+  const { embedKey } = req.params;
+  if (!supabase) return res.status(503).json({ error: 'Public checkout is unavailable' });
+
+  res.set('Cache-Control', 'public, max-age=180, s-maxage=600, stale-while-revalidate=300');
+
+  const cachedBundle = publicEmbedCache.get(`form_products:${embedKey}`);
+  if (cachedBundle) return res.json(cachedBundle);
+
+  let form = publicEmbedCache.get(`form:${embedKey}`);
+  if (!form) {
+    const { data, error: formError } = await supabase
+      .from('forms')
+      .select('linked_product_id, fields_config, store_id')
+      .eq('embed_key', embedKey)
+      .maybeSingle();
+    if (formError) return res.status(502).json({ error: 'Checkout form could not be loaded' });
+    form = data;
+  }
+  if (!form?.linked_product_id || !form.store_id) return res.status(404).json({ error: 'Checkout product not found' });
+
+  try {
+    const result = await resolveProductsForForm(form);
+    if (!result) return res.status(404).json({ error: 'Checkout product not found' });
+    publicEmbedCache.set(`form_products:${embedKey}`, result);
+    res.json(result);
+  } catch (e) {
+    return res.status(502).json({ error: 'Checkout product could not be loaded' });
+  }
 }
 
 export async function getCategories(req, res) {
@@ -122,6 +154,8 @@ export async function createProduct(req, res) {
 
     if (!error && data && data.length > 0) {
       mockProducts.unshift(data[0]);
+      publicEmbedCache.invalidatePrefix('products:');
+      publicEmbedCache.invalidatePrefix('form_products:');
       console.log('✅ Product successfully saved to Supabase permanently:', data[0].name);
       return res.status(201).json(data[0]);
     } else if (error) {
@@ -152,6 +186,8 @@ export async function updateProduct(req, res) {
     if (!error && data && data.length > 0) {
       const idx = mockProducts.findIndex(p => p.id === id);
       if (idx !== -1) mockProducts[idx] = { ...mockProducts[idx], ...data[0] };
+      publicEmbedCache.invalidatePrefix('products:');
+      publicEmbedCache.invalidatePrefix('form_products:');
       return res.json(data[0]);
     }
     if (error) return res.status(502).json({ error: 'Product could not be updated in Supabase', details: error.message });
@@ -172,6 +208,8 @@ export async function deleteProduct(req, res) {
     const { error } = await supabase.from('products').delete().eq('id', id).eq('store_id', req.storeId);
     if (!error) {
       mockProducts = mockProducts.filter(p => p.id !== id);
+      publicEmbedCache.invalidatePrefix('products:');
+      publicEmbedCache.invalidatePrefix('form_products:');
       return res.json({ success: true, id });
     }
     return res.status(502).json({ error: 'Product could not be deleted from Supabase', details: error.message });
@@ -265,6 +303,8 @@ export async function recordStockAdjustment(req, res) {
   if (idx !== -1) {
     mockProducts[idx].available_stock = Math.max(0, (mockProducts[idx].available_stock || 0) + delta);
   }
+  publicEmbedCache.invalidatePrefix('products:');
+  publicEmbedCache.invalidatePrefix('form_products:');
 
   res.json({ success: true, message: 'Stock movement recorded successfully' });
 }
