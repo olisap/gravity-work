@@ -32,6 +32,9 @@ export default function WhatsAppGatewayCard({ onStatusChange }) {
         setStatus(data.status);
         setQrCode(data.qrCode);
         setConnectedUser(data.user);
+        if (data.lastError && data.status === 'disconnected') {
+          setFeedback({ type: 'error', text: data.lastError });
+        }
         if (onStatusChange) onStatusChange(data);
       }
     } catch (err) {
@@ -45,32 +48,36 @@ export default function WhatsAppGatewayCard({ onStatusChange }) {
     fetchStatus();
   }, []);
 
-  // Poll status while waiting for scan
+  // Poll status while waiting for QR or scan
   useEffect(() => {
     let interval = null;
     if (status === 'connecting') {
       interval = setInterval(() => {
         fetchStatus();
-      }, 3000);
+      }, 2000);
     }
     return () => {
       if (interval) clearInterval(interval);
     };
   }, [status]);
 
-  const handleConnect = async () => {
+  const handleConnect = async (fresh = false) => {
     setConnecting(true);
     setFeedback({ type: '', text: '' });
     try {
       const res = await fetch(apiUrl('/api/whatsapp/connect'), {
         method: 'POST',
-        headers: getHeaders()
+        headers: getHeaders(),
+        body: JSON.stringify({ fresh })
       });
       if (res.ok) {
         const data = await res.json();
         setStatus(data.status);
         setQrCode(data.qrCode);
         setConnectedUser(data.user);
+        if (data.lastError && data.status === 'disconnected') {
+          setFeedback({ type: 'error', text: data.lastError });
+        }
       } else {
         const err = await res.json();
         setFeedback({ type: 'error', text: err.error || 'Failed to start WhatsApp connection' });
@@ -275,6 +282,33 @@ export default function WhatsAppGatewayCard({ onStatusChange }) {
             </button>
           </div>
         </div>
+      ) : status === 'connecting' ? (
+        <div className="p-6 rounded-2xl bg-slate-900/60 border border-amber-500/30 text-center space-y-4 animate-fade-in">
+          <Loader2 className="w-9 h-9 text-amber-400 animate-spin mx-auto" />
+          <div className="space-y-1">
+            <h4 className="text-sm font-bold text-slate-200">Generating WhatsApp QR Code...</h4>
+            <p className="text-xs text-slate-400">
+              Connecting to WhatsApp servers. Your QR scan code will appear here in a few seconds.
+            </p>
+          </div>
+          <div className="flex flex-wrap justify-center gap-3 pt-1">
+            <button
+              onClick={() => handleConnect(true)}
+              disabled={connecting}
+              className="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${connecting ? 'animate-spin' : ''}`} />
+              Generate Fresh QR
+            </button>
+            <button
+              onClick={handleDisconnect}
+              disabled={disconnecting}
+              className="text-xs px-3 py-1.5 rounded-lg text-rose-400 hover:bg-rose-500/10 border border-rose-500/20"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
       ) : (
         <div className="p-6 rounded-2xl bg-slate-900/50 border border-slate-800 text-center space-y-4">
           <div className="max-w-md mx-auto space-y-2">
@@ -287,7 +321,7 @@ export default function WhatsAppGatewayCard({ onStatusChange }) {
 
           <div className="flex flex-wrap justify-center gap-3 pt-2">
             <button
-              onClick={handleConnect}
+              onClick={() => handleConnect(false)}
               disabled={connecting}
               className="btn-primary py-2.5 px-6 text-xs flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500"
             >

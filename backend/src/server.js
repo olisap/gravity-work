@@ -137,7 +137,16 @@ app.get('/api/whatsapp/status', requireAuth, requireStoreContext, async (req, re
 
 app.post('/api/whatsapp/connect', requireAuth, requireStoreContext, async (req, res) => {
   try {
-    const status = await whatsappService.connect(req.storeId);
+    let status = await whatsappService.connect(req.storeId, {
+      manual: true,
+      fresh: Boolean(req.body?.fresh)
+    });
+    // Wait briefly (up to 3.5s) for QR generation or connection open so the UI receives it immediately
+    const deadline = Date.now() + 3500;
+    while (status.status === 'connecting' && !status.qrCode && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 250));
+      status = whatsappService.getStatus(req.storeId);
+    }
     res.json(status);
   } catch (err) {
     res.status(500).json({ error: err.message });

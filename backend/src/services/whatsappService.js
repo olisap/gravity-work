@@ -3,6 +3,9 @@ import fs from 'fs';
 import { supabase } from '../config/supabase.js';
 
 let _waDepsPromise = null;
+let _cachedWaVersion = null;
+let _cachedWaVersionAt = 0;
+
 async function getWaDeps() {
   if (!_waDepsPromise) {
     _waDepsPromise = Promise.all([
@@ -13,11 +16,40 @@ async function getWaDeps() {
       makeWASocket: baileys.default,
       DisconnectReason: baileys.DisconnectReason,
       useMultiFileAuthState: baileys.useMultiFileAuthState,
+      fetchLatestWaWebVersion: baileys.fetchLatestWaWebVersion,
+      fetchLatestBaileysVersion: baileys.fetchLatestBaileysVersion,
       QRCode: qrMod.default,
       pino: pinoMod.default
     }));
   }
   return _waDepsPromise;
+}
+
+async function getLatestWaVersion(deps) {
+  if (_cachedWaVersion && Date.now() - _cachedWaVersionAt < 60 * 60 * 1000) {
+    return _cachedWaVersion;
+  }
+  try {
+    if (deps.fetchLatestWaWebVersion) {
+      const res = await deps.fetchLatestWaWebVersion();
+      if (Array.isArray(res?.version)) {
+        _cachedWaVersion = res.version;
+        _cachedWaVersionAt = Date.now();
+        return _cachedWaVersion;
+      }
+    }
+  } catch {}
+  try {
+    if (deps.fetchLatestBaileysVersion) {
+      const res = await deps.fetchLatestBaileysVersion();
+      if (Array.isArray(res?.version)) {
+        _cachedWaVersion = res.version;
+        _cachedWaVersionAt = Date.now();
+        return _cachedWaVersion;
+      }
+    }
+  } catch {}
+  return undefined;
 }
 
 export const DEFAULT_STORE_ID = '00000000-0000-0000-0000-784723738041';
@@ -49,7 +81,9 @@ class WhatsAppService {
         connectedUser: null,
         isInitializing: false,
         reconnectAttempts: 0,
-        cloudSyncTimer: null
+        reconnectTimer: null,
+        cloudSyncTimer: null,
+        lastError: null
       });
     }
     return this.sessions.get(sid);
@@ -127,7 +161,8 @@ class WhatsAppService {
       status: session.status,
       qrCode: session.qrCode,
       user: session.connectedUser,
-      authExists
+      authExists,
+      lastError: session.lastError || null
     };
   }
 
@@ -282,11 +317,21 @@ class WhatsAppService {
   }
 
   // Initialize and connect socket for a specific store
-  async connect(storeId) {
+  async connect(storeId, options = {}) {
     const sid = this.resolveStoreId(storeId);
     const session = this.getSession(sid);
 
-    if (session.status === 'connected' && session.sock) {
+    if (session.reconnectTimer) {
+      clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
+    }
+
+    if (options.manual) {
+      session.reconnectAttempts = 0;
+      session.lastError = null;
+    }
+
+    if (session.status === 'connected' && session.sock && !options.fresh) {
       return this.getStatus(sid);
     }
 
@@ -298,15 +343,21 @@ class WhatsAppService {
       session.sock = null;
     }
 
+    if (options.fresh) {
+      this.clearAuthFiles(sid);
+      await this.clearCloudSession(sid);
+    }
+
     session.isInitializing = true;
     session.status = 'connecting';
     session.qrCode = null;
+    session.lastError = null;
 
     try {
       const authDir = this.getAuthDir(sid);
 
       // 1. If local folder is not registered, attempt to restore from Supabase Storage
-      if (!this.hasLocalAuth(sid)) {
+      if (!options.fresh && !this.hasLocalAuth(sid)) {
         await this.restoreAuthFromSupabase(sid);
       }
 
@@ -314,11 +365,14 @@ class WhatsAppService {
         fs.mkdirSync(authDir, { recursive: true });
       }
 
-      const { makeWASocket, DisconnectReason, useMultiFileAuthState, QRCode, pino } = await getWaDeps();
+      const deps = await getWaDeps();
+      const { makeWASocket, DisconnectReason, useMultiFileAuthState, QRCode, pino } = deps;
+      const version = await getLatestWaVersion(deps);
 
       const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
       session.sock = makeWASocket({
+        ...(version ? { version } : {}),
         auth: state,
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
@@ -345,6 +399,7 @@ class WhatsAppService {
           try {
             session.qrCode = await QRCode.toDataURL(qr, { margin: 2, scale: 6 });
             session.status = 'connecting';
+            session.lastError = null;
             console.log(`📲 [WhatsAppService] New QR code generated for store ${sid}.`);
           } catch (err) {
             console.error('Failed to generate QR data URL:', err);
@@ -353,19 +408,30 @@ class WhatsAppService {
 
         if (connection === 'close') {
           const statusCode = lastDisconnect?.error?.output?.statusCode;
-          const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+          const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
 
           console.log(`⚠️ [WhatsAppService] Store ${sid} connection closed. Code: ${statusCode}. Logged out: ${isLoggedOut}`);
           session.connectedUser = null;
           session.qrCode = null;
 
           if (!isLoggedOut) {
+            const isPaired = this.hasLocalAuth(sid);
+            // Stop looping if unpaired QR pairing fails repeatedly
+            if (!isPaired && session.reconnectAttempts >= 3) {
+              session.status = 'disconnected';
+              session.isInitializing = false;
+              session.reconnectAttempts = 0;
+              session.lastError = `Unable to generate WhatsApp QR code (status ${statusCode || 'unknown'}). Please try again.`;
+              return;
+            }
+
             // Reconnect with exponential backoff up to 30s
             const delay = Math.min(3000 * Math.pow(1.4, session.reconnectAttempts), 30000);
             session.reconnectAttempts++;
             session.status = 'connecting';
             console.log(`🔄 [WhatsAppService] Auto-reconnecting store ${sid} in ${Math.round(delay / 1000)}s (attempt ${session.reconnectAttempts})...`);
-            setTimeout(() => {
+            session.reconnectTimer = setTimeout(() => {
+              session.reconnectTimer = null;
               session.isInitializing = false;
               this.connect(sid).catch(err => console.warn('Reconnect failed:', err.message));
             }, delay);
@@ -373,15 +439,16 @@ class WhatsAppService {
             session.status = 'disconnected';
             session.isInitializing = false;
             session.reconnectAttempts = 0;
-            console.log(`⚠️ [WhatsAppService] Store ${sid} session disconnected or closed by WhatsApp server (code ${statusCode}). Preserving cloud session backup for recovery.`);
-            // Only clear local memory/cache, but PRESERVE cloud backup in Supabase.
-            // Cloud session is only permanently purged when the merchant explicitly clicks "Disconnect" in the CRM UI.
+            session.lastError = 'WhatsApp session was logged out. Click Link WhatsApp to scan a new QR code.';
+            console.log(`⚠️ [WhatsAppService] Store ${sid} logged out (code ${statusCode}). Clearing revoked session files so a new QR can be generated.`);
             this.clearAuthFiles(sid);
+            await this.clearCloudSession(sid);
           }
         } else if (connection === 'open') {
           console.log(`✅ [WhatsAppService] Connected successfully to WhatsApp Web Gateway for store ${sid}!`);
           session.status = 'connected';
           session.qrCode = null;
+          session.lastError = null;
           session.reconnectAttempts = 0;
           session.isInitializing = false;
 
@@ -419,6 +486,11 @@ class WhatsAppService {
   async disconnect(storeId) {
     const sid = this.resolveStoreId(storeId);
     const session = this.getSession(sid);
+
+    if (session.reconnectTimer) {
+      clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
+    }
 
     try {
       if (session.sock) {
