@@ -32,24 +32,32 @@ async function getLatestWaVersion(deps) {
   try {
     if (deps.fetchLatestWaWebVersion) {
       const res = await deps.fetchLatestWaWebVersion();
-      if (Array.isArray(res?.version)) {
+      if (res?.isLatest && Array.isArray(res?.version)) {
         _cachedWaVersion = res.version;
         _cachedWaVersionAt = Date.now();
+        console.log(`🌐 [WhatsAppService] Using live WA Web version: ${_cachedWaVersion.join('.')}`);
         return _cachedWaVersion;
       }
+      console.warn('⚠️ [WhatsAppService] fetchLatestWaWebVersion did not return isLatest=true:', res?.error?.message || res?.version);
     }
-  } catch {}
+  } catch (e) {
+    console.warn('⚠️ [WhatsAppService] fetchLatestWaWebVersion failed:', e.message);
+  }
   try {
     if (deps.fetchLatestBaileysVersion) {
       const res = await deps.fetchLatestBaileysVersion();
-      if (Array.isArray(res?.version)) {
+      if (res?.isLatest && Array.isArray(res?.version)) {
         _cachedWaVersion = res.version;
         _cachedWaVersionAt = Date.now();
+        console.log(`🌐 [WhatsAppService] Using latest Baileys version: ${_cachedWaVersion.join('.')}`);
         return _cachedWaVersion;
       }
     }
-  } catch {}
-  return undefined;
+  } catch (e) {
+    console.warn('⚠️ [WhatsAppService] fetchLatestBaileysVersion failed:', e.message);
+  }
+  // Safe modern baseline if both remote lookups fail
+  return [2, 3000, 1058350443];
 }
 
 export const DEFAULT_STORE_ID = '00000000-0000-0000-0000-784723738041';
@@ -415,6 +423,10 @@ class WhatsAppService {
           session.qrCode = null;
 
           if (!isLoggedOut) {
+            if (statusCode === 405) {
+              _cachedWaVersion = null;
+              _cachedWaVersionAt = 0;
+            }
             const isPaired = this.hasLocalAuth(sid);
             // Stop looping if unpaired QR pairing fails repeatedly
             if (!isPaired && session.reconnectAttempts >= 3) {
